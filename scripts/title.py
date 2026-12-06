@@ -38,7 +38,12 @@ def main():
         "year",
     ):
         p.add_argument("--" + key)
+    p.add_argument(
+        "--nirs-version", choices=("short", "full"), help="Поля титула ПКР или ИУ10"
+    )
     a = p.parse_args()
+    if a.nirs_version and a.type != "nirs":
+        p.error("--nirs-version доступен только с --type nirs")
     if a.output.suffix.lower() != ".docx":
         p.error("Для результата укажи новый DOCX")
     document, kind = KINDS[a.type]
@@ -55,9 +60,7 @@ def main():
         or (
             "Проверил"
             if a.type in ("course", "homework")
-            else "Руководитель"
-            if a.type != "custom"
-            else None
+            else "Руководитель" if a.type != "custom" else None
         ),
         РУКОВОДИТЕЛЬ=a.supervisor,
         ГОД=a.year,
@@ -68,6 +71,8 @@ def main():
             xml = src.read("word/document.xml").decode()
             if a.type == "nirs":
                 xml = xml.replace('w:top="1701"', 'w:top="1134"')
+                if a.nirs_version == "full":
+                    xml = xml.replace('w:right="1134"', 'w:right="850"')
             if a.topic == "":
                 xml = xml.replace("Тема: «{{ТЕМА}}»", "")
 

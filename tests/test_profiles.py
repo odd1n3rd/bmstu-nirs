@@ -54,12 +54,13 @@ class Profiles(unittest.TestCase):
                 "ВКР",
                 "Курсов",
                 "EXE",
-                "ожидается 1.5",
+
                 "ориентира программы",
             ]:
                 self.assertNotIn(token, msg)
             self.assertEqual("лимит 5" in msg, mode == "short")
-            self.assertEqual("имя полного отчёта" in msg, mode == "full")
+            self.assertNotIn("имя полного отчёта", msg)
+            self.assertEqual("ожидается 1.5" in msg, mode == "full")
 
     def test_levels(self):
         for level, limit in VKR_LIMITS.items():

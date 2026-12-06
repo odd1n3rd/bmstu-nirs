@@ -129,7 +129,7 @@ def structure(kind, text, add):
         add("Курсовая работа · проверить формулировку цели")
 
 
-def audit(path, mode="auto", pdf=None, level=None):
+def audit(path, mode="auto", pdf=None, level=None, pkr_package=False, exe_checks=False):
 
     found = collections.defaultdict(list)
 
@@ -161,11 +161,17 @@ def audit(path, mode="auto", pdf=None, level=None):
                 add(
                     "Вид работы не определён однозначно. Укажи --mode для профильной проверки"
                 )
-        pkr = mode in ("nirs", "short", "full")
+        nirs = mode in ("nirs", "short", "full")
+        pkr = mode == "short"
+        full = mode == "full"
+        if pkr_package and not full:
+            raise ValueError("--pkr-package применяется только в режиме full")
+        if exe_checks and not nirs:
+            raise ValueError("--exe-checks применяется только к НИРС")
         academic = mode in ("vkr", "course", "project")
         if level and (mode != "vkr" or level not in VKR_LIMITS):
             raise ValueError("--level применяется только к ВКР с известным уровнем")
-        if mode != "general" and detected and detected != ["nirs" if pkr else mode]:
+        if mode != "general" and detected and detected != ["nirs" if nirs else mode]:
             add("Титул расходится с выбранным профилем. Применён только явный профиль")
         if not detected and mode in ("course", "project", "vkr"):
             add("Проверь название вида работы на титуле")
@@ -188,28 +194,43 @@ def audit(path, mode="auto", pdf=None, level=None):
             for k in z.namelist()
             if re.fullmatch(r"word/(header|footer)\d+\.xml", k)
         }
+        even = False
+        rels = {}
+        if full and "word/_rels/document.xml.rels" in z.namelist():
+            import posixpath
+
+            rels = {
+                x.get("Id"): posixpath.normpath(
+                    posixpath.join("word", x.get("Target", ""))
+                ).lstrip("/")
+                for x in read("word/_rels/document.xml.rels")
+                if x.get("TargetMode") != "External"
+            }
         if "word/settings.xml" in z.namelist():
+            even = enabled(read("word/settings.xml").find(tag("evenAndOddHeaders")))
             prot = read("word/settings.xml").find(tag("documentProtection"))
             if academic and attr(prot, "enforcement") in ("1", "true", "on"):
                 add("EXE · включена защита документа")
 
     sections = list(root.iter(tag("sectPr")))
-    if (pkr or academic) and not sections:
+    if (nirs or academic) and not sections:
         add("Не удалось определить параметры страницы")
-    for n, s in enumerate(sections if pkr or academic else [], 1):
+    for n, s in enumerate(sections if nirs or academic else [], 1):
         loc = "секция " + str(n)
         for obj, k, expect in [
             ("pgSz", "w", 210),
             ("pgSz", "h", 297),
             ("pgMar", "gutter", 0),
             ("pgMar", "left", 30),
-            ("pgMar", "right", 20),
+            ("pgMar", "right", 15 if full else 20),
             ("pgMar", "top", 20),
             ("pgMar", "bottom", 20),
         ]:
-            if pkr and k == "gutter":
+            if nirs and k == "gutter":
                 continue
-            if not pkr and k in ("left", "right", "top", "bottom"):
+            if not nirs and k in ("left", "right", "top", "bottom"):
+                continue
+            if mode == "nirs" and k == "right":
                 continue
             a = attr(s.find(tag(obj)), k, "0" if k == "gutter" else None)
             name = dict(
@@ -225,6 +246,14 @@ def audit(path, mode="auto", pdf=None, level=None):
                 add("Не задано поле «" + name + "»", loc)
             elif abs(mm(a) - expect) > 0.25:
                 add(f"{name} {mm(a):.1f} мм, нужно {expect}", loc)
+        if full:
+            for k, label in (("header", "верхнего"), ("footer", "нижнего")):
+                a = attr(s.find(tag("pgMar")), k)
+                if a is None or abs(mm(a) - 12.5) > 0.25:
+                    add(
+                        f"ИУ10 · расстояние до {label} колонтитула должно быть 12,5 мм",
+                        loc,
+                    )
         if academic:
             for k in ("header", "footer"):
                 a = attr(s.find(tag("pgMar")), k)
@@ -239,12 +268,62 @@ def audit(path, mode="auto", pdf=None, level=None):
         )
         return bool(re.search(r"\bPAGE\b", ins, re.I))
 
+    if full and rels:
+        # A missing reference inherits the preceding section's part.
+        linked = {}
+        active = set()
+        rid = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+        for index, section in enumerate(sections, 1):
+            for kind in ("header", "footer"):
+                for ref in section.findall(tag(kind + "Reference")):
+                    linked[kind, attr(ref, "type")] = rels.get(ref.get(rid))
+            variants = ["default"] + (["even"] if even else [])
+            if enabled(section.find(tag("titlePg"))):
+                variants.append("first")
+            for variant in variants:
+                for kind in ("header", "footer"):
+                    key = linked.get((kind, variant))
+                    if key in parts:
+                        active.add(key)
+                        if index == 1 and variant == "first" and page(parts[key]):
+                            add("ИУ10 · на титуле должен быть скрыт номер", key)
+                footer = linked.get(("footer", variant))
+                if not (index == 1 and (variant == "first" or len(sections) > 1)):
+                    if footer not in parts or not page(parts[footer]):
+                        add(
+                            "ИУ10 · проверить номер внизу по центру",
+                            f"секция {index}, {variant}",
+                        )
+        if sections:
+            parts = {k: parts[k] for k in active}
     nums = [k for k, v in parts.items() if page(v)]
-    if (pkr or academic) and not nums:
+    if full:
+        for key, part in parts.items():
+            if "header" in key and (
+                page(part)
+                or content(part).strip()
+                or any(
+                    part.find(".//" + tag(k)) is not None
+                    for k in ("drawing", "pict", "fldSimple", "instrText")
+                )
+            ):
+                add("ИУ10 · верхний колонтитул должен быть пустым", key)
+            if "footer" in key and (
+                content(part).strip().strip("0123456789").strip()
+                or any(
+                    part.find(".//" + tag(k)) is not None for k in ("drawing", "pict")
+                )
+            ):
+                add("ИУ10 · внизу допускается только номер страницы", key)
+        if not any("footer" in key for key in nums) and not (
+            rels and len(sections) == 1
+        ):
+            add("ИУ10 · нужен номер PAGE внизу по центру")
+    if (nirs or academic) and not nums:
         add("Не найдено поле PAGE в колонтитулах")
     if pkr and any("footer" in k for k in nums):
         add("ПКР · PAGE внизу, требуется сверху по центру")
-    for k in nums if academic or pkr else []:
+    for k in nums if academic or nirs else []:
         ps = list(parts[k].iter(tag("p")))
         if academic and len(ps) != 1:
             add("EXE · проверить число абзацев колонтитула", k)
@@ -252,7 +331,7 @@ def audit(path, mode="auto", pdf=None, level=None):
             if page(p) and attr(p.find(W + "pPr/" + W + "jc")) not in (None, "center"):
                 add("Номер не по центру", k)
     if (
-        (pkr or academic)
+        (nirs or academic)
         and sections
         and nums
         and not enabled(sections[0].find(tag("titlePg")))
@@ -290,6 +369,13 @@ def audit(path, mode="auto", pdf=None, level=None):
                 )
         return out
 
+    if full:
+        for key in nums:
+            for para in parts[key].iter(tag("p")):
+                if page(para) and para.find(W + "pPr/" + W + "jc") is None:
+                    sid = attr(para.find(W + "pPr/" + W + "pStyle")) or normal
+                    if props("pPr", [sid], None).get("jc", {}).get("val") != "center":
+                        add("ИУ10 · проверить центрирование номера", key)
     paragraphs = list(root.iter(tag("p")))
     cells = {p for c in root.iter(tag("tc")) for p in c.iter(tag("p"))}
     texts = [content(p) for p in paragraphs]
@@ -308,7 +394,7 @@ def audit(path, mode="auto", pdf=None, level=None):
                 r"^(актуальность[. :]|введение$|аннотация$|реферат$)", t.strip(), re.I
             )
         ),
-        0,
+        -1,
     )
     bodycount = 0
     for i, p in enumerate(paragraphs, 1):
@@ -323,9 +409,22 @@ def audit(path, mode="auto", pdf=None, level=None):
             continue
         prop = props("pPr", [sid], pp)
         table = p in cells
+        code = (
+            full
+            and i > start
+            and bool(
+                re.search(
+                    r"(?:^|[ _-])(?:code|код|листинг|source code|исходный код)(?:$|[ _-])",
+                    style_name,
+                    re.I,
+                )
+            )
+        )
+        data_cell = full and table and start >= 0 and i > start + 1
         # Sample prose, excluding titles, labels, source code, references and lists.
         prose = (
             i > start
+            and not code
             and not t.lstrip().startswith(("#", "//"))
             and not table
             and len(t.strip()) >= 75
@@ -340,9 +439,22 @@ def audit(path, mode="auto", pdf=None, level=None):
                 t.strip().startswith("«") and prop.get("jc", {}).get("val") == "center"
             )
         )
+        if full and re.fullmatch(
+            r"АННОТАЦИЯ|СОДЕРЖАНИЕ|ВВЕДЕНИЕ|ЗАКЛЮЧЕНИЕ|СПИСОК ИСПОЛЬЗОВАННЫХ ИСТОЧНИКОВ",
+            t.strip().rstrip("."),
+            re.I,
+        ):
+            if prop.get("jc", {}).get("val") != "center":
+                add("ИУ10 · структурный заголовок должен быть по центру", loc)
+            if "numPr" in prop:
+                add("ИУ10 · проверить отсутствие нумерации структурного заголовка", loc)
         if prose:
             bodycount += 1
-        if ((pkr or academic) and prose) or (table and i > start and academic):
+        if (
+            ((full or pkr or academic) and prose)
+            or data_cell
+            or (table and i > start and academic)
+        ):
             sp = prop.get("spacing", {})
             target = 240 if table or pkr else 360
             line = int(sp.get("line", 240))
@@ -353,7 +465,14 @@ def audit(path, mode="auto", pdf=None, level=None):
                     else f"{line / 20} пт"
                 )
                 add(f"Интервал {actual}, ожидается {target / 240:g}", loc)
-        if prose and (pkr or academic):
+        if prose and (nirs or academic):
+            if full:
+                spacing = prop.get("spacing", {})
+                if any(
+                    int(spacing.get(k, 0))
+                    for k in ("before", "after", "beforeLines", "afterLines")
+                ):
+                    add("ИУ10 · убрать интервалы до и после абзаца", loc)
             if academic and (
                 t[0].isspace()
                 or re.match(
@@ -367,17 +486,19 @@ def audit(path, mode="auto", pdf=None, level=None):
             ):
                 add("EXE · пробел или табуляция в начале", loc)
             align = prop.get("jc", {}).get("val", "left")
-            if align not in ("both", "center" if not pkr else "both"):
+            if align not in ("both", "center" if not nirs else "both"):
                 add("Проверить выравнивание текста по ширине", loc)
             ind = prop.get("ind", {})
             for side, alias in [("left", "start"), ("right", "end")]:
+                if full and int(ind.get(alias, ind.get(side, 0))):
+                    add("ИУ10 · убрать боковые отступы", loc)
                 if academic and int(ind.get(alias, ind.get(side, 0))):
                     add("EXE · ненулевой боковой отступ " + side, loc)
             first = mm(ind.get("firstLine", 0)) - mm(ind.get("hanging", 0))
             if not (
                 abs(first) < 0.05
                 if align == "center"
-                else 12.45 <= first <= (12.55 if pkr else 12.75)
+                else 12.45 <= first <= (12.55 if nirs else 12.75)
             ):
                 add(f"Первая строка {first:.2f} мм, проверить отступ", loc)
         for r in p.iter(tag("r")):
@@ -405,20 +526,40 @@ def audit(path, mode="auto", pdf=None, level=None):
                 add("EXE · уплотнённый текст", loc)
             if academic and rv("color", "auto").lower() not in ("auto", "000000"):
                 add("EXE · проверить цвет текста", loc)
-            if prose and pkr:
-                font = rp.get("rFonts", {}).get("hAnsi") or rp.get("rFonts", {}).get(
-                    "ascii"
-                )
-                if font != "Times New Roman":
-                    add("ПКР · проверить шрифт " + (font or "(тема или не задан)"), loc)
-                if rv("sz") != "24":
-                    add(
-                        "ПКР · кегль "
-                        + (str(int(rv("sz")) / 2) if rv("sz") else "не определён")
-                        + ", рекомендовано 12 пт",
-                        loc,
+            run_style = attr(r.find(W + "rPr/" + W + "rStyle"))
+            run_code = code or (
+                full
+                and bool(
+                    re.search(
+                        r"code|код|листинг",
+                        (
+                            (val(byid[run_style], "name") or run_style)
+                            if run_style in byid
+                            else run_style or ""
+                        ),
+                        re.I,
                     )
-    if (academic or pkr) and not bodycount:
+                )
+            )
+            if (prose and nirs) or data_cell or run_code:
+                fonts = rp.get("rFonts", {})
+                font = fonts.get("hAnsi") or fonts.get("ascii")
+                expected = "Courier New" if run_code else "Times New Roman"
+                label = "ИУ10" if full else "ПКР" if pkr else "НИРС"
+                if (font or "").casefold() != expected.casefold():
+                    add(f"{label} · проверить шрифт, нужен {expected}", loc)
+                size = 12 if data_cell or pkr else 14
+                if mode != "nirs" and rv("sz") != str(size * 2):
+                    actual = str(int(rv("sz")) / 2) if rv("sz") else "не определён"
+                    rule = "рекомендовано" if pkr else "нужно"
+                    add(f"{label} · кегль {actual}, {rule} {size} пт", loc)
+    if full:
+        if __package__:
+            from .iu10 import check_structure
+        else:
+            from iu10 import check_structure
+        check_structure(root, add)
+    if (academic or nirs) and not bodycount:
         add("Не найден основной текст для выборочной проверки")
     for key, label in [
         ("ins", "вставки"),
@@ -467,7 +608,7 @@ def audit(path, mode="auto", pdf=None, level=None):
                 add("Образец · нет заголовка «" + h + "»")
         if re.search("Фамилия_|ФИО_|№группы", text, re.I):
             add("ПКР · остался шаблон имени файла")
-    if mode == "full" and not re.fullmatch(r".+_.+_\d{4}_НИРС\.docx", path.name, re.I):
+    if pkr_package and not re.fullmatch(r".+_.+_\d{4}_НИРС\.docx", path.name, re.I):
         add("ПКР · имя полного отчёта не по шаблону")
     pages = None
     if pdf:
@@ -503,15 +644,30 @@ def audit(path, mode="auto", pdf=None, level=None):
                 add("Пустая страница или нет текстового слоя", str(i))
                 continue
             number = lambda l: bool(re.fullmatch(r"[–—\s-]*" + str(i) + r"[–—\s-]*", l))
-            if (academic or pkr) and i == 1 and (number(lines[0]) or number(lines[-1])):
+            if (
+                (academic or nirs)
+                and i == 1
+                and (number(lines[0]) or number(lines[-1]))
+            ):
                 add("Проверить номер на титуле")
             if i > 1 and academic and not (number(lines[0]) or number(lines[-1])):
                 add("PDF · номер не распознан вверху или внизу", str(i))
+            if i > 1 and full and not number(lines[-1]):
+                add(
+                    (
+                        "ИУ10 · PDF · номер сверху"
+                        if number(lines[0])
+                        else "ИУ10 · PDF · номер снизу не распознан"
+                    ),
+                    str(i),
+                )
             if i > 1 and pkr and not number(lines[0]):
                 add(
-                    "PDF · номер снизу"
-                    if number(lines[-1])
-                    else "PDF · номер сверху не распознан",
+                    (
+                        "PDF · номер снизу"
+                        if number(lines[-1])
+                        else "PDF · номер сверху не распознан"
+                    ),
                     str(i),
                 )
         if mode == "short" and (
@@ -519,7 +675,25 @@ def audit(path, mode="auto", pdf=None, level=None):
             or not re.search(r"з\s*а\s*д\s*а\s*н\s*и\s*е", pages[1], re.I)
         ):
             add("PDF · на стр. 2 не распознано задание")
+    extra = collections.defaultdict(list)
+    if exe_checks:
+        # Separate advisory output. Never mix EXE heuristics into the faculty verdict.
+        for n, sec in enumerate(sections, 1):
+            margin = sec.find(tag("pgMar"))
+            right = attr(margin, "right")
+            if right and abs(mm(right) - 10) > 0.2:
+                width = attr(sec.find(tag("pgSz")), "w")
+                if width and mm(width) <= 220:
+                    extra["НИР · ориентир EXE для правого поля 10 мм"].append(
+                        f"секция {n}"
+                    )
+        if any("header" in key for key in nums):
+            extra["НИР · EXE ожидает номер снизу"].append("PAGE")
+        for n, tr in enumerate(root.iter(tag("trHeight")), 1):
+            if attr(tr, "hRule") == "exact" and mm(attr(tr, default=0)) < 6:
+                extra["EXE · точная высота строки меньше 6 мм"].append(str(n))
     return dict(
+        exe_advisories=dict(extra),
         file=path.name,
         mode=mode,
         requested=requested,
@@ -527,15 +701,32 @@ def audit(path, mode="auto", pdf=None, level=None):
         level=level,
         notes=(
             [
-                "Версия НИРС не уточнена. Для краткой укажи --mode short, для полной --mode full."
+                "ИУ10 · сверь вручную содержание аннотации, выводы, источники, подписи и вёрстку."
             ]
-            if mode == "nirs"
-            else ["Уровень ВКР не указан, нижний ориентир объёма отключён."]
-            if mode == "vkr" and not level
-            else ["Для сравнения объёма ВКР передай --pdf."]
-            if mode == "vkr" and not pdf
-            else ["Только общие технические проверки."]
-            if mode in ("homework", "general")
+            if full
+            else (
+                [
+                    "Версия НИРС не уточнена. Для краткой укажи --mode short, для полной --mode full."
+                ]
+                if mode == "nirs"
+                else (
+                    ["Уровень ВКР не указан, нижний ориентир объёма отключён."]
+                    if mode == "vkr" and not level
+                    else (
+                        ["Для сравнения объёма ВКР передай --pdf."]
+                        if mode == "vkr" and not pdf
+                        else (
+                            ["Только общие технические проверки."]
+                            if mode in ("homework", "general")
+                            else []
+                        )
+                    )
+                )
+            )
+        )
+        + (
+            ["Дополнительные ориентиры EXE для НИР не влияют на код возврата."]
+            if exe_checks
             else []
         )
         + (
@@ -568,10 +759,20 @@ def main():
         choices=tuple(VKR_LIMITS),
         help="Только для ВКР. Бакалавр, магистр или специалист",
     )
+    parser.add_argument(
+        "--pkr-package",
+        action="store_true",
+        help="В full проверить также имя приложения к краткому отчёту ПКР",
+    )
+    parser.add_argument(
+        "--exe-checks",
+        action="store_true",
+        help="Отдельные подсказки Самоконтроля для НИРС",
+    )
     parser.add_argument("--json", action="store_true")
     a = parser.parse_args()
     try:
-        r = audit(a.docx, a.mode, a.pdf, a.level)
+        r = audit(a.docx, a.mode, a.pdf, a.level, a.pkr_package, a.exe_checks)
     except (
         OSError,
         ValueError,
@@ -603,10 +804,14 @@ def main():
             print(
                 "-",
                 msg,
-                ("(" + str(len(places)) + ") " + " / ".join(places[:2]))
-                if places
-                else "",
+                (
+                    ("(" + str(len(places)) + ") " + " / ".join(places[:2]))
+                    if places
+                    else ""
+                ),
             )
+        for msg, where in r["exe_advisories"].items():
+            print("· Справочно ·", msg, " / ".join(where[:2]))
         if not r["findings"]:
             print("В проверенной части замечаний нет.")
     return int(bool(r["findings"]))
